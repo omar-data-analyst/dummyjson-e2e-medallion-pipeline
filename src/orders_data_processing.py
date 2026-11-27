@@ -7,6 +7,8 @@ from pyspark.sql import SparkSession, functions as F
 from pyspark.sql.functions import col, current_timestamp, to_date, trim, lit, when
 from pyspark.sql.types import StringType
 from google.cloud import bigquery
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 # ==========================================
 # 1. Export Data From API
@@ -16,17 +18,35 @@ spark = SparkSession.builder \
     .getOrCreate()
 
 url = 'https://dummyjson.com/carts'
-response = requests.get(url)
 
-if response.status_code == 200:
+# إعداد استراتيجية إعادة المحاولة في حال بطء الشبكة أو أخطاء الخادم المؤقتة
+retry_strategy = Retry(
+    total=3,
+    backoff_factor=2,
+    status_forcelist=[429, 500, 502, 503, 504],
+    allowed_methods=["GET"]
+)
+
+adapter = HTTPAdapter(max_retries=retry_strategy)
+
+http = requests.Session()
+http.mount("https://", adapter)
+http.mount("http://", adapter)
+
+try:
+    response = http.get(url, timeout=20)
+    response.raise_for_status()
+
     json_data = response.json()
-    carts_list = json_data["carts"]
+    carts_list = json_data.get("carts", [])
 
     json_strings = [json.dumps(item) for item in carts_list]
     rdd = spark.sparkContext.parallelize(json_strings)
     raw_df = spark.read.json(rdd)
-else:
-    print('Error Connection')
+except Exception as e:
+    raise RuntimeError(f"Failed to fetch carts data from API after retries: {e}")
+finally:
+    http.close()
 
 raw_df.printSchema()
 
