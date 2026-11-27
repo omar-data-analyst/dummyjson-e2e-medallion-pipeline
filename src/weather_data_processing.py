@@ -7,8 +7,10 @@ from pyspark.sql import SparkSession, functions as F
 from pyspark.sql.functions import col, current_timestamp, trim, to_timestamp
 from pyspark.sql.types import StringType
 from google.cloud import bigquery
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
-# ==========================================
+# ===========================================
 # 1. Export Data From Api (Open-Meteo Weather)
 # ==========================================
 spark = SparkSession.builder \
@@ -22,19 +24,40 @@ params = {
     "current_weather": True
 }
 
-response = requests.get(url, params=params)
+# Make retry_strategy for Requests
+retry_strategy = Retry(
+    total=3,
+    backoff_factor=2,
+    status_forcelist=[429, 500, 502, 503, 504],
+    allowed_methods=["GET"]
+)
 
-if response.status_code == 200:
+adapter = HTTPAdapter(max_retries=retry_strategy)
+
+http = requests.Session()
+http.mount("https://", adapter)
+http.mount("http://", adapter)
+
+# Import Data from Api
+try:
+    response = http.get(url, params=params, timeout=20)
+    response.raise_for_status()  
+    
     json_data = response.json()
     current_weather_data = json_data.get("current_weather", {})
     weather_list = [current_weather_data]
-
+    
     json_strings = [json.dumps(item) for item in weather_list]
     rdd = spark.sparkContext.parallelize(json_strings)
     raw_df = spark.read.json(rdd)
-else:
-    print('Error Connection:', response.status_code)
 
+except Exception as e:
+    raise RuntimeError(f"Failed to fetch weather data from API after retries: {e}")
+
+finally:
+    http.close()
+
+# 3. Show Results
 raw_df.printSchema()
 raw_df.show()
 
@@ -136,14 +159,6 @@ def clean_weather_data(df):
          .otherwise(F.lit("Nighttime"))
     )
 
-    # 5. Data Quality Audit Status
-    df_clean = df_clean.withColumn(
-        "calculation_audit_status",
-        F.when(F.col("temperature").isNull() | F.col("windspeed").isNull(),
-               F.lit("ERROR: Missing Critical Metrics"))
-         .otherwise(F.lit("ALL_VALID"))
-    )
-
     return df_clean
 
 # Apply Cleaning on df_bronze directly
@@ -176,7 +191,7 @@ print(f"Successfully uploaded {len(combined_silver)} rows to {table_id_silver}."
 # ==========================================
 df_gold_base = df_silver.withColumn("gold_loaded_at", current_timestamp())
 
-# Fact Weather Metrics Table
+# dim_weather Table
 dim_weather = df_gold_base.select([
     'weather_surrogate_id',
     'weather_timestamp',
