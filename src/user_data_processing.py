@@ -6,6 +6,8 @@ from pyspark.sql import SparkSession, functions as F
 from pyspark.sql.functions import col, current_timestamp, trim, to_date, coalesce
 from pyspark.sql.types import StringType
 from google.cloud import bigquery
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 # ==========================================
 # 1. Export Data From Api
@@ -18,17 +20,35 @@ spark = SparkSession.builder \
 spark.conf.set("spark.sql.ansi.enabled", "false")
 
 url = 'https://dummyjson.com/users'
-response = requests.get(url)
 
-if response.status_code == 200:
+# إعداد استراتيجية إعادة المحاولة في حال بطء الشبكة أو أخطاء الخادم المؤقتة
+retry_strategy = Retry(
+    total=3,
+    backoff_factor=2,
+    status_forcelist=[429, 500, 502, 503, 504],
+    allowed_methods=["GET"]
+)
+
+adapter = HTTPAdapter(max_retries=retry_strategy)
+
+http = requests.Session()
+http.mount("https://", adapter)
+http.mount("http://", adapter)
+
+try:
+    response = http.get(url, timeout=20)
+    response.raise_for_status()
+
     json_data = response.json()
-    users_list = json_data["users"]
+    users_list = json_data.get("users", [])
 
     json_strings = [json.dumps(item) for item in users_list]
     rdd = spark.sparkContext.parallelize(json_strings)
     raw_df = spark.read.json(rdd)
-else:
-    print('Error Connection')
+except Exception as e:
+    raise RuntimeError(f"Failed to fetch users data from API after retries: {e}")
+finally:
+    http.close()
 
 raw_df.printSchema()
 raw_df.show(5)
@@ -102,8 +122,8 @@ df_bronze = df_bronze.withColumn("bronze_loaded_at", current_timestamp())
 df_bronze = df_bronze.withColumn(
     'user_surrogate_id',
     F.concat(
-        F.col("id").cast("string"), 
-        F.lit("_"), 
+        F.col("id").cast("string"),
+        F.lit("_"),
         F.date_format(F.col("bronze_loaded_at"), "yyyy-MM-dd")
     )
 )
@@ -136,9 +156,9 @@ print(f"Successfully uploaded {len(combined_df)} rows to {table_id_bronze}.")
 # ==========================================
 # الفلترة الأولية للأعمدة الرئيسية من df_bronze مباشرة
 df_silver = df_bronze.filter(
-    (col('id').isNotNull()) & 
-    (col('id') > 0) & 
-    (col('email').isNotNull()) & 
+    (col('id').isNotNull()) &
+    (col('id') > 0) &
+    (col('email').isNotNull()) &
     (col('email') != '')
 )
 
