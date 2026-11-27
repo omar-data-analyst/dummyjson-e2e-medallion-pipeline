@@ -12,11 +12,14 @@ Original file is located at
 # Importing necessary Modules
 import json
 import requests
+import pandas as pd
 from google.cloud import bigquery
 from datetime import datetime
 from pyspark.sql import SparkSession, functions as F
 from pyspark.sql.types import StringType, NumericType, DateType
 from pyspark.sql.functions import col, current_timestamp, to_date, trim, date_format, lit, when
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 """## Export Data From Api"""
 
@@ -26,26 +29,43 @@ spark = SparkSession.builder.appName(
 ).getOrCreate()
 
 url = "https://api.frankfurter.app/latest?from=USD"
-response = requests.get(url)
+
+# إعداد استراتيجية إعادة المحاولة في حال بطء الشبكة أو أخطاء الخادم المؤقتة
+retry_strategy = Retry(
+    total=3,
+    backoff_factor=2,
+    status_forcelist=[429, 500, 502, 503, 504],
+    allowed_methods=["GET"]
+)
+
+adapter = HTTPAdapter(max_retries=retry_strategy)
+
+http = requests.Session()
+http.mount("https://", adapter)
+http.mount("http://", adapter)
 
 # Extracting data
-if response.status_code == 200:
-  json_data = response.json()
+try:
+    response = http.get(url, timeout=20)
+    response.raise_for_status()
 
-  base_currency = json_data["base"]
-  date = json_data["date"]
-  rates_dict = json_data["rates"]
+    json_data = response.json()
+    base_currency = json_data.get("base", "USD")
+    date = json_data.get("date")
+    rates_dict = json_data.get("rates", {})
 
-  rates_list = [
-      {"base": base_currency, "date": date, "currency": curr, "rate": rate}
-      for curr, rate in rates_dict.items()
-  ]
+    rates_list = [
+        {"base": base_currency, "date": date, "currency": curr, "rate": rate}
+        for curr, rate in rates_dict.items()
+    ]
 
-  json_strings = [json.dumps(item) for item in rates_list]
-  rdd = spark.sparkContext.parallelize(json_strings)
-  raw_df = spark.read.json(rdd)
-else:
-  print("Error Connection")
+    json_strings = [json.dumps(item) for item in rates_list]
+    rdd = spark.sparkContext.parallelize(json_strings)
+    raw_df = spark.read.json(rdd)
+except Exception as e:
+    raise RuntimeError(f"Failed to fetch currency data from API after retries: {e}")
+finally:
+    http.close()
 
 # Show Results
 raw_df.printSchema()
