@@ -6,6 +6,8 @@ from pyspark.sql import SparkSession, functions as F
 from pyspark.sql.functions import col, current_timestamp, trim
 from pyspark.sql.types import StringType
 from google.cloud import bigquery
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 # ==========================================
 # 1. Export Data From Api
@@ -15,17 +17,35 @@ spark = SparkSession.builder \
     .getOrCreate()
 
 url = 'https://dummyjson.com/recipes'
-response = requests.get(url)
 
-if response.status_code == 200:
+# إعداد استراتيجية إعادة المحاولة في حال بطء الشبكة أو أخطاء الخادم المؤقتة
+retry_strategy = Retry(
+    total=3,
+    backoff_factor=2,
+    status_forcelist=[429, 500, 502, 503, 504],
+    allowed_methods=["GET"]
+)
+
+adapter = HTTPAdapter(max_retries=retry_strategy)
+
+http = requests.Session()
+http.mount("https://", adapter)
+http.mount("http://", adapter)
+
+try:
+    response = http.get(url, timeout=20)
+    response.raise_for_status()
+
     json_data = response.json()
-    recipes_list = json_data["recipes"]
+    recipes_list = json_data.get("recipes", [])
 
     json_strings = [json.dumps(item) for item in recipes_list]
     rdd = spark.sparkContext.parallelize(json_strings)
     raw_df = spark.read.json(rdd)
-else:
-    print('Error Connection')
+except Exception as e:
+    raise RuntimeError(f"Failed to fetch recipes data from API after retries: {e}")
+finally:
+    http.close()
 
 raw_df.printSchema()
 raw_df.show(5)
@@ -58,8 +78,8 @@ df_bronze = df_bronze.withColumn("bronze_loaded_at", current_timestamp())
 df_bronze = df_bronze.withColumn(
     'recipe_surrogate_id',
     F.concat(
-        F.col("recipe_id").cast("string"), 
-        F.lit("_"), 
+        F.col("recipe_id").cast("string"),
+        F.lit("_"),
         F.date_format(F.col("bronze_loaded_at"), "yyyy-MM-dd")
     )
 )
@@ -92,7 +112,7 @@ print(f"Successfully uploaded {len(combined_df)} rows to {table_id_bronze}.")
 # ==========================================
 # الفلترة الأولية للأعمدة على df_bronze
 df_silver = df_bronze.filter(
-    (col('recipe_id').isNotNull()) & 
+    (col('recipe_id').isNotNull()) &
     (col('recipe_id') > 0)
 )
 
@@ -256,7 +276,7 @@ gold_tables = {
 for table_name, df_table in gold_tables.items():
     table_id_gold = f"{project_id}.gold.{table_name}"
     new_pandas_df = df_table.toPandas()
-    
+
     try:
         query = f"SELECT * FROM `{table_id_gold}`"
         old_pandas_df = client.query(query).to_dataframe()
