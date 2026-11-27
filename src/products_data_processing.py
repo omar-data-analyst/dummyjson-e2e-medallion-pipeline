@@ -6,6 +6,8 @@ from pyspark.sql import SparkSession, functions as F
 from pyspark.sql.functions import col, concat_ws, current_timestamp
 from pyspark.sql.types import StringType
 from google.cloud import bigquery
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 # ==========================================
 # 1. Export Data From Api
@@ -15,17 +17,35 @@ spark = SparkSession.builder \
     .getOrCreate()
 
 url = 'https://dummyjson.com/products?limit=200'
-response = requests.get(url)
 
-if response.status_code == 200:
+# إعداد استراتيجية إعادة المحاولة في حال بطء الشبكة أو أخطاء الخادم المؤقتة
+retry_strategy = Retry(
+    total=3,
+    backoff_factor=2,
+    status_forcelist=[429, 500, 502, 503, 504],
+    allowed_methods=["GET"]
+)
+
+adapter = HTTPAdapter(max_retries=retry_strategy)
+
+http = requests.Session()
+http.mount("https://", adapter)
+http.mount("http://", adapter)
+
+try:
+    response = http.get(url, timeout=20)
+    response.raise_for_status()
+
     json_data = response.json()
-    products_list = json_data["products"]
+    products_list = json_data.get("products", [])
 
     json_strings = [json.dumps(item) for item in products_list]
     rdd = spark.sparkContext.parallelize(json_strings)
     raw_df = spark.read.json(rdd)
-else:
-    print('Error Connection')
+except Exception as e:
+    raise RuntimeError(f"Failed to fetch products data from API after retries: {e}")
+finally:
+    http.close()
 
 raw_df.printSchema()
 raw_df.show(5)
@@ -34,29 +54,29 @@ raw_df.show(5)
 # 2. Bronze Layer
 # ==========================================
 df_bronze = raw_df.select(
-        col("id"),
-        col("title"),
-        col("description"),
-        col("category"),
-        col("price"),
-        col("discountPercentage"),
-        col("rating"),
-        col("stock"),
-        col("brand"),
-        col("sku"),
-        col("weight"),
-        concat_ws(',', col('tags')).alias('all_tags'),
-        col("meta.createdAt").alias("created_at"),
-        col("meta.updatedAt").alias("updated_at"),
-        col("meta.barcode").alias("barcode"),
-        col("dimensions.width").alias("dimension_width"),
-        col("dimensions.height").alias("dimension_height"),
-        col("dimensions.depth").alias("dimension_depth"),
-        col("warrantyInformation"),
-        col("shippingInformation"),
-        col("availabilityStatus"),
-        col("returnPolicy"),
-        col("minimumOrderQuantity")
+    col("id"),
+    col("title"),
+    col("description"),
+    col("category"),
+    col("price"),
+    col("discountPercentage"),
+    col("rating"),
+    col("stock"),
+    col("brand"),
+    col("sku"),
+    col("weight"),
+    concat_ws(',', col('tags')).alias('all_tags'),
+    col("meta.createdAt").alias("created_at"),
+    col("meta.updatedAt").alias("updated_at"),
+    col("meta.barcode").alias("barcode"),
+    col("dimensions.width").alias("dimension_width"),
+    col("dimensions.height").alias("dimension_height"),
+    col("dimensions.depth").alias("dimension_depth"),
+    col("warrantyInformation"),
+    col("shippingInformation"),
+    col("availabilityStatus"),
+    col("returnPolicy"),
+    col("minimumOrderQuantity")
 )
 
 # إضافة ختم البرونز والمفتاح البديل اليومي الثابت (YYYY-MM-DD)
@@ -98,9 +118,9 @@ print(f"Successfully uploaded {len(combined_df)} rows to {table_id_bronze}.")
 # ==========================================
 # الفلترة الآمنة بدون مقارنة النص الفارغ مع الحقول الرقمية
 df_silver = df_bronze.filter(
-    (col('id').isNotNull()) & 
-    (col('id') > 0) & 
-    (col('sku').isNotNull()) & 
+    (col('id').isNotNull()) &
+    (col('id') > 0) &
+    (col('sku').isNotNull()) &
     (col('sku') != '')
 )
 
@@ -122,7 +142,7 @@ df_silver = df_silver.replace(brand_mapping, subset=["brand"])
 info_and_desc_columns = ['description', 'warrantyInformation', 'shippingInformation']
 for column_name in info_and_desc_columns:
     df_silver = df_silver.withColumn(
-        column_name, 
+        column_name,
         F.when(F.col(column_name).isNull(), 'Unknown').otherwise(F.col(column_name))
     )
 
@@ -189,7 +209,7 @@ gold_tables = {
 for table_name, df_table in gold_tables.items():
     table_id_gold = f"{project_id}.gold.{table_name}"
     new_pandas_df = df_table.toPandas()
-    
+
     try:
         query = f"SELECT * FROM `{table_id_gold}`"
         old_pandas_df = client.query(query).to_dataframe()
