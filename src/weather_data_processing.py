@@ -1,14 +1,20 @@
 # -*- coding: utf-8 -*-
 import json
+import sys
+from pathlib import Path
 import requests
-from datetime import datetime
-import pandas as pd
 from pyspark.sql import SparkSession, functions as F
-from pyspark.sql.functions import col, current_timestamp, trim, to_timestamp
-from pyspark.sql.types import StringType
+from pyspark.sql.functions import current_timestamp
 from google.cloud import bigquery
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
+
+# إضافة جذر المشروع (dummyjson-e2e-medallion-pipeline) لاستيراد bq_loader.py
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from bq_loader import load_layer_to_bigquery
 
 # ===========================================
 # 1. Export Data From Api (Open-Meteo Weather)
@@ -41,12 +47,12 @@ http.mount("http://", adapter)
 # Import Data from Api
 try:
     response = http.get(url, params=params, timeout=20)
-    response.raise_for_status()  
-    
+    response.raise_for_status()
+
     json_data = response.json()
     current_weather_data = json_data.get("current_weather", {})
-    weather_list = [current_weather_data]
-    
+    weather_list = [current_weather_data] if current_weather_data else []
+
     json_strings = [json.dumps(item) for item in weather_list]
     rdd = spark.sparkContext.parallelize(json_strings)
     raw_df = spark.read.json(rdd)
@@ -60,6 +66,9 @@ finally:
 # 3. Show Results
 raw_df.printSchema()
 raw_df.show()
+
+project_id = "dummyjson-e2e-pipeline"
+client = bigquery.Client(project=project_id)
 
 # ==========================================
 # 2. Bronze Layer
@@ -79,34 +88,20 @@ df_bronze = df_bronze.withColumn("bronze_loaded_at", current_timestamp())
 df_bronze = df_bronze.withColumn(
     'weather_surrogate_id',
     F.concat(
-        F.regexp_replace(F.col("time"), r"[^0-9]", ""), 
-        F.lit("_"), 
+        F.regexp_replace(F.col("time"), r"[^0-9]", ""),
+        F.lit("_"),
         F.date_format(F.col("bronze_loaded_at"), "yyyy-MM-dd")
     )
 )
 
-project_id = "dummyjson-e2e-pipeline"
-table_id_bronze = f"{project_id}.bronze.weather"
-client = bigquery.Client(project=project_id)
-
-new_pandas_df = df_bronze.toPandas()
-
-try:
-    query = f"SELECT * FROM `{table_id_bronze}`"
-    old_pandas_df = client.query(query).to_dataframe()
-    combined_df = pd.concat([old_pandas_df, new_pandas_df], ignore_index=True)
-    combined_df = combined_df.drop_duplicates(subset=['weather_surrogate_id'], keep='last')
-    print("Successfully merged old bronze data with new data locally.")
-except Exception as e:
-    print(f"Bronze table does not exist yet or first run. Using new data only. Error: {e}")
-    combined_df = new_pandas_df
-
-combined_df['weather_surrogate_id'] = combined_df['weather_surrogate_id'].astype(str)
-
-job_config = bigquery.LoadJobConfig(write_disposition="WRITE_TRUNCATE")
-job = client.load_table_from_dataframe(combined_df, table_id_bronze, job_config=job_config)
-job.result()
-print(f"Successfully uploaded {len(combined_df)} rows to {table_id_bronze}.")
+load_layer_to_bigquery(
+    client=client,
+    project_id=project_id,
+    layer="bronze",
+    table_name="weather",
+    df=df_bronze,
+    dedup_col="weather_surrogate_id",
+)
 
 # ==========================================
 # 3. Cleaning Stage & Silver Layer
@@ -166,25 +161,15 @@ df_silver = clean_weather_data(df_bronze)
 
 # Add silver_loaded_at timestamp
 df_silver = df_silver.withColumn("silver_loaded_at", current_timestamp())
-table_id_silver = f"{project_id}.silver.weather"
 
-new_pandas_df_silver = df_silver.toPandas()
-
-try:
-    query = f"SELECT * FROM `{table_id_silver}`"
-    old_pandas_df = client.query(query).to_dataframe()
-    combined_silver = pd.concat([old_pandas_df, new_pandas_df_silver], ignore_index=True)
-    combined_silver = combined_silver.drop_duplicates(subset=['weather_surrogate_id'], keep='last')
-    print("Successfully merged old Silver data with new data locally.")
-except Exception as e:
-    print(f"Silver table does not exist yet or first run. Using new data only. Error: {e}")
-    combined_silver = new_pandas_df_silver
-
-combined_silver['weather_surrogate_id'] = combined_silver['weather_surrogate_id'].astype(str)
-
-job = client.load_table_from_dataframe(combined_silver, table_id_silver, job_config=job_config)
-job.result()
-print(f"Successfully uploaded {len(combined_silver)} rows to {table_id_silver}.")
+load_layer_to_bigquery(
+    client=client,
+    project_id=project_id,
+    layer="silver",
+    table_name="weather",
+    df=df_silver,
+    dedup_col="weather_surrogate_id",
+)
 
 # ==========================================
 # 4. Gold Layer (Star Schema Model)
@@ -200,7 +185,6 @@ dim_weather = df_gold_base.select([
     'winddirection',
     'temp_category',
     'wind_severity',
-    'calculation_audit_status',
     'gold_loaded_at',
     'silver_loaded_at',
     'bronze_loaded_at'
@@ -233,25 +217,15 @@ dim_weather_location = df_gold_base.select([
 gold_tables = {
     'dim_weather': dim_weather,
     'dim_weather_conditions': dim_weather_conditions,
-    'dim_weather_location': dim_weather_location
+    'dim_weather_location': dim_weather_location,
 }
 
 for table_name, df_table in gold_tables.items():
-    table_id_gold = f"{project_id}.gold.{table_name}"
-    new_pandas_df = df_table.toPandas()
-    
-    try:
-        query = f"SELECT * FROM `{table_id_gold}`"
-        old_pandas_df = client.query(query).to_dataframe()
-        combined_gold = pd.concat([old_pandas_df, new_pandas_df], ignore_index=True)
-        combined_gold = combined_gold.drop_duplicates(subset=['weather_surrogate_id'], keep='last')
-        print(f"Successfully merged old data for {table_name}.")
-    except Exception as e:
-        print(f"Table {table_name} does not exist yet. Using new data only. Error: {e}")
-        combined_gold = new_pandas_df
-
-    combined_gold['weather_surrogate_id'] = combined_gold['weather_surrogate_id'].astype(str)
-
-    job = client.load_table_from_dataframe(combined_gold, table_id_gold, job_config=job_config)
-    job.result()
-    print(f"Successfully uploaded {len(combined_gold)} rows to {table_id_gold}.")
+    load_layer_to_bigquery(
+        client=client,
+        project_id=project_id,
+        layer="gold",
+        table_name=table_name,
+        df=df_table,
+        dedup_col="weather_surrogate_id",
+    )
