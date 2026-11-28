@@ -11,8 +11,9 @@ Original file is located at
 
 # Importing necessary Modules
 import json
+import sys
+from pathlib import Path
 import requests
-import pandas as pd
 from google.cloud import bigquery
 from datetime import datetime
 from pyspark.sql import SparkSession, functions as F
@@ -20,6 +21,13 @@ from pyspark.sql.types import StringType, NumericType, DateType
 from pyspark.sql.functions import col, current_timestamp, to_date, trim, date_format, lit, when
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
+
+# إضافة جذر المشروع (dummyjson-e2e-medallion-pipeline) لاستيراد bq_loader.py
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from bq_loader import load_layer_to_bigquery
 
 """## Export Data From Api"""
 
@@ -71,6 +79,9 @@ finally:
 raw_df.printSchema()
 raw_df.show(5)
 
+project_id = "dummyjson-e2e-pipeline"
+client = bigquery.Client(project=project_id)
+
 """## **Bronze Layer**
 Processing & Staging Data to ready for Silver Layer
 """
@@ -86,29 +97,14 @@ df_bronze = df_bronze.withColumn(
     )
 )
 
-project_id = "dummyjson-e2e-pipeline"
-client = bigquery.Client(project=project_id)
-table_id_bronze = f"{project_id}.bronze.currency_raw"
-
-new_pandas_df = df_bronze.toPandas()
-
-try:
-    query = f"SELECT * FROM `{table_id_bronze}`"
-    old_pandas_df = client.query(query).to_dataframe()
-    combined_df = pd.concat([old_pandas_df, new_pandas_df], ignore_index=True)
-    combined_df = combined_df.drop_duplicates(subset=['currency_surrogate_id'], keep='last')
-    print("Successfully merged old bronze data with new data locally.")
-except Exception as e:
-    print(f"Bronze table does not exist yet or first run. Using new data only. Error: {e}")
-    combined_df = new_pandas_df
-
-combined_df['currency_surrogate_id'] = combined_df['currency_surrogate_id'].astype(str)
-
-job_config = bigquery.LoadJobConfig(write_disposition="WRITE_TRUNCATE")
-job = client.load_table_from_dataframe(combined_df, table_id_bronze, job_config=job_config)
-job.result()
-
-print(f"Successfully uploaded {len(combined_df)} rows to the Bronze layer table in BigQuery.")
+load_layer_to_bigquery(
+    client=client,
+    project_id=project_id,
+    layer="bronze",
+    table_name="currency_raw",
+    df=df_bronze,
+    dedup_col="currency_surrogate_id",
+)
 
 """### Cleaning Stage"""
 
@@ -126,25 +122,14 @@ df_silver = df_silver.filter(
 # إضافة ختم السيلفر
 df_silver = df_silver.withColumn("silver_loaded_at", current_timestamp())
 
-table_id_silver = f"{project_id}.silver.currency"
-new_pandas_df_silver = df_silver.toPandas()
-
-try:
-    query = f"SELECT * FROM `{table_id_silver}`"
-    old_pandas_df = client.query(query).to_dataframe()
-    combined_silver = pd.concat([old_pandas_df, new_pandas_df_silver], ignore_index=True)
-    combined_silver = combined_silver.drop_duplicates(subset=['currency_surrogate_id'], keep='last')
-    print("Successfully merged old Silver data with new data locally.")
-except Exception as e:
-    print(f"Silver table does not exist yet or first run. Using new data only. Error: {e}")
-    combined_silver = new_pandas_df_silver
-
-combined_silver['currency_surrogate_id'] = combined_silver['currency_surrogate_id'].astype(str)
-
-job = client.load_table_from_dataframe(combined_silver, table_id_silver, job_config=job_config)
-job.result()
-
-print(f"Successfully uploaded {len(combined_silver)} rows to the Silver layer table in BigQuery.")
+load_layer_to_bigquery(
+    client=client,
+    project_id=project_id,
+    layer="silver",
+    table_name="currency",
+    df=df_silver,
+    dedup_col="currency_surrogate_id",
+)
 
 """## Gold Layer
 - processing Data for Gold layer
@@ -164,22 +149,11 @@ dim_currency = df_gold.select([
     'bronze_loaded_at'
 ])
 
-table_id_gold = f"{project_id}.gold.dim_currency"
-new_pandas_df_gold = dim_currency.toPandas()
-
-try:
-    query = f"SELECT * FROM `{table_id_gold}`"
-    old_pandas_df = client.query(query).to_dataframe()
-    combined_gold = pd.concat([old_pandas_df, new_pandas_df_gold], ignore_index=True)
-    combined_gold = combined_gold.drop_duplicates(subset=['currency_surrogate_id'], keep='last')
-    print("Successfully merged old Gold data with new data locally.")
-except Exception as e:
-    print(f"Gold table does not exist yet. Using new data only. Error: {e}")
-    combined_gold = new_pandas_df_gold
-
-combined_gold['currency_surrogate_id'] = combined_gold['currency_surrogate_id'].astype(str)
-
-job = client.load_table_from_dataframe(combined_gold, table_id_gold, job_config=job_config)
-job.result()
-
-print(f"Successfully uploaded {len(combined_gold)} rows to the Gold layer table in BigQuery.")
+load_layer_to_bigquery(
+    client=client,
+    project_id=project_id,
+    layer="gold",
+    table_name="dim_currency",
+    df=dim_currency,
+    dedup_col="currency_surrogate_id",
+)
