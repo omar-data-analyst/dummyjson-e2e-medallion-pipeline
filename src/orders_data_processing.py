@@ -137,7 +137,7 @@ df_silver = df_silver.filter(
 
 df_silver = df_silver.filter(
     (F.col('total') > 0) &
-    ((F.col('discountedTotal') >= 0) | (F.col('discountedTotal').isNull())) &
+    ((F.col('discountedTotal') >= 0)) &
     (F.col('totalProducts') > 0) &
     (F.col('totalQuantity') > 0) &
     (F.col('product_price') > 0) &
@@ -152,7 +152,7 @@ numeric_cols = ['total', 'product_total_price', 'discountedTotal', 'product_pric
 for name in numeric_cols:
     df_silver = df_silver.withColumn(name, F.round(F.col(name), 2))
 
-# إضافة عمود التدقيق للحسابات
+# Add calculation_audit_status
 df_silver = df_silver.withColumn(
     "calculation_audit_status",
     F.when(
@@ -163,6 +163,9 @@ df_silver = df_silver.withColumn(
         F.lit("ERROR: Discounted Total Mismatch")
     ).otherwise(F.lit("ALL_VALID"))
 )
+
+# Filter ALL_VALID Only
+df_silver = df_silver.filter(F.col("calculation_audit_status") == "ALL_VALID")
 
 # إضافة الخصومات والعملة قبل ترحيل السيلفر
 df_silver = df_silver.withColumn("currency", lit("USD"))
