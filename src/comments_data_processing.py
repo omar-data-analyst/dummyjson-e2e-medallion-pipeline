@@ -40,7 +40,7 @@ http.mount("https://", adapter)
 http.mount("http://", adapter)
 
 try:
-    response = http.get(url, timeout=20)
+    response = http.get(url, timeout=(10,45))
     response.raise_for_status()
 
     json_data = response.json()
