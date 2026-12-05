@@ -71,3 +71,7 @@ jobs:
       # [7] Run Products Data Pipeline
       - name: Run Products Pipeline
         run: python src/products_data_processing.py
+
+      # [8] Run data_quality_checks.py
+      - name: Run data_quality_checks
+        run: python src/data_quality_checks.py
