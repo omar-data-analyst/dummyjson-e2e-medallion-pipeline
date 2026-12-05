@@ -162,7 +162,7 @@ df_gold = df_gold.withColumn(
     F.concat(
         F.col("user_id").cast("string"),
         F.lit("_"),
-        F.date_format(F.col("gold_loaded_at"), "yyyy-MM-dd")
+        F.date_format(F.col("bronze_loaded_at"), "yyyy-MM-dd")
     )
 )
 
